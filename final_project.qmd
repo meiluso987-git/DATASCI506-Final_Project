@@ -4,23 +4,495 @@ format: html
 editor: visual
 ---
 
-## Quarto
-
-Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
-
-## Running Code
-
-When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+# 1. Simulation Setup
 
 ```{r}
-1 + 1
+RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+set.seed(123)
+B <- 10000L
+sizes <- c(10L, 20L, 30L, 50L, 100L,200L, 500L, 1000L)
 ```
 
-You can add options to executable code like this
+# 2. Population Distributions and CDF Distance
 
 ```{r}
-#| echo: false
-2 * 2
+models <- list(
+  list(
+    name = "Normal",
+    gen = function(k) rnorm(k),
+    mu = 0,
+    sigma = 1
+  ),
+
+  list(
+    name = "Uniform",
+    gen = function(k) runif(k, -sqrt(3), sqrt(3)),
+    mu = 0,
+    sigma = 1
+  ),
+
+  list(
+    name = "Exponential",
+    gen = function(k) rexp(k),
+    mu = 1,
+    sigma = 1
+  ),
+
+  list(
+    name = "Lognormal (sdlog=1)",
+    gen = function(k) rlnorm(k, 0, 1),
+    mu = exp(0.5),
+    sigma = sqrt((exp(1) - 1) * exp(1))
+  ),
+
+  list(
+    name = "Lognormal (sdlog=2)",
+    gen = function(k) rlnorm(k, 0, 2),
+    mu = exp(2),
+    sigma = sqrt((exp(4) - 1) * exp(4))
+  ),
+
+  list(
+    name = "t (df=3)",
+    gen = function(k) rt(k, 3),
+    mu = 0,
+    sigma = sqrt(3)
+  ),
+
+  list(
+    name = "t (df=5)",
+    gen = function(k) rt(k, 5),
+    mu = 0,
+    sigma = sqrt(5/3)
+  ),
+
+  list(
+    name = "Bernoulli (p=0.1)",
+    gen = function(k) rbinom(k, 1, 0.1),
+    mu = 0.1,
+    sigma = 0.3
+  ),
+
+  list(
+    name = "Normal mixture",
+    gen = function(k)
+      rnorm(k) + ifelse(rbinom(k, 1, 0.5) == 1, 3, -3),
+    mu = 0,
+    sigma = sqrt(10)
+  ),
+
+  list(
+    name = "Chi-square (df=1)",
+    gen = function(k) rchisq(k, 1),
+    mu = 1,
+    sigma = sqrt(2)
+  )
+) 
+
+kolmogorov <- function(z) {
+  p <- pnorm(sort(z))
+  b <- length(p)
+  max(
+    seq_len(b) / b - p,
+    p - (seq_len(b) - 1) / b
+  )
+}
 ```
 
-The `echo: false` option disables the printing of code (only output is displayed).
+# 3. Monte Carlo Simulation
+
+```{r}
+rows <- list()
+index <- 0L
+
+for (d in seq_along(models)) {
+  m <- models[[d]]
+  for (n in sizes) {
+    z <- tstat <- numeric(B)
+    for (start in seq.int(1L, B, by = 500L)) {
+
+      ids <- start:min(start + 499L, B)
+
+      x <- matrix(
+        m$gen(length(ids) * n),
+        nrow = length(ids),
+        ncol = n
+      )
+
+      means <- rowMeans(x)
+      s <- sqrt(rowSums((x - means)^2) / (n - 1))
+      z[ids] <- sqrt(n) * (means - m$mu) / m$sigma
+
+      tstat[ids] <- ifelse(
+        s == 0,
+        ifelse(
+          means == m$mu,
+          0,
+          sign(means - m$mu) * Inf
+        ),
+        sqrt(n) * (means - m$mu) / s
+      )
+    }
+
+    crit <- qt(0.975, n - 1)
+
+    index <- index + 1L
+
+    rows[[index]] <- data.frame(
+      distribution = m$name,
+      n = n,
+      B = B,
+      D = kolmogorov(z),
+      known_sigma_coverage =
+        mean(abs(z) <= qnorm(0.975)),
+      t_coverage =
+        mean(abs(tstat) <= crit),
+      below_interval =
+        mean(tstat > crit),
+      above_interval =
+        mean(tstat < -crit)
+    )
+  }
+}
+
+res <- do.call(rbind, rows)
+res$coverage_mcse <- sqrt(
+  res$t_coverage * (1 - res$t_coverage) / B
+)
+res$pass <- res$D <= 0.02 & res$t_coverage >= 0.94 & res$t_coverage <= 0.96
+```
+
+# 4. First Sustained Passing Sample Size
+
+```{r}
+thresholds <- do.call(
+  rbind,
+  lapply(models, function(m) {
+
+    s <- res[res$distribution == m$name, ]
+
+    ok <- vapply(
+      seq_len(nrow(s)),
+      function(i) all(s$pass[i:nrow(s)]),
+      logical(1)
+    )
+
+    data.frame(
+      distribution = m$name,
+      first_sustained_n =
+        if (any(ok)) min(s$n[ok]) else NA
+    )
+  })
+)
+```
+
+# 5. Results at n = 30（1000）
+
+```{r}
+results_30 <- res[res$n == 30, ]
+results_1000 <- res[res$n == 1000, ]
+results_30
+```
+
+# 6. Summary Table
+
+```{r}
+summary_table <- data.frame(
+  Distribution = results_30$distribution,
+  D = round(results_30$D, 4),
+  Coverage = sprintf(
+    "%.2f%%",
+    results_30$t_coverage * 100
+  ),
+  First_sustained_n = ifelse(
+    is.na(thresholds$first_sustained_n),
+    "Not reached",
+    thresholds$first_sustained_n
+  )
+)
+
+knitr::kable(summary_table)
+```
+
+# 7. Visualization
+
+```{r}
+cols <- c(
+  "#222222", "#0072B2", "#009E73",
+  "#D55E00", "#CC79A7", "#56B4E9",
+  "#8B6508", "#882255", "#44AA99",
+  "#AA4499"
+)
+
+draw <- function() {
+
+  layout(
+    matrix(c(1, 2, 3, 3), 2, 2, byrow = TRUE),
+    heights = c(1, 0.20)
+  )
+
+  par(
+    mar = c(4, 4.2, 2.4, 1),
+    oma = c(0, 0, 0, 0),
+    mgp = c(2.6, 0.7, 0),
+    cex = 0.9
+  )
+
+  # Panel A: Normal approximation
+
+  plot(
+    NA,
+    xlim = range(sizes),
+    ylim = c(0, max(res$D) * 1.08),
+    log = "x",
+    xaxt = "n",
+    xlab = "Sample size n (log scale)",
+    ylab = "Empirical Kolmogorov distance",
+    main = "A. Normal approximation"
+  )
+
+  axis(
+    1,
+    at = c(10, 30, 100, 300, 1000),
+    labels = c(10, 30, 100, 300, 1000)
+  )
+
+  abline(h = 0.02, lty = 2, col = "gray45")
+
+  for (i in seq_along(models)) {
+    s <- res[res$distribution == models[[i]]$name, ]
+    lines(
+      s$n, s$D,
+      type = "b",
+      col = cols[i],
+      pch = i,
+      lwd = 1.5
+    )
+  }
+
+  # Panel B: Confidence interval coverage
+
+  plot(
+    NA,
+    xlim = range(sizes),
+    ylim = c(min(0.60, min(res$t_coverage) - 0.02),
+             0.98),
+    log = "x",
+    xaxt = "n",
+    xlab = "Sample size n (log scale)",
+    ylab = "95% Student t interval coverage",
+    main = "B. Mean interval coverage"
+  )
+
+  rect(
+    10, 0.94, 1000, 0.96,
+    col = "#E6E6E6",
+    border = NA
+  )
+
+  abline(h = 0.95, lty = 2, col = "gray45")
+
+  axis(
+    1,
+    at = c(10, 30, 100, 300, 1000),
+    labels = c(10, 30, 100, 300, 1000)
+  )
+
+  for (i in seq_along(models)) {
+    s <- res[res$distribution == models[[i]]$name, ]
+    lines(
+      s$n, s$t_coverage,
+      type = "b",
+      col = cols[i],
+      pch = i,
+      lwd = 1.5
+    )
+  }
+
+  # Shared legend
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend(
+    "center",
+    legend = vapply(models, `[[`, "", "name"),
+    col = cols,
+    pch = seq_along(models),
+    lty = 1,
+    ncol = 5,
+    bty = "n",
+    cex = 0.65
+  )
+}
+```
+
+# 8. Display Figure
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4.8
+#| warning: false
+
+draw()
+```
+
+# 9. Validation
+
+```{r}
+stopifnot(
+  nrow(res) == 80L,
+  all(is.finite(res$D)),
+  all(res$t_coverage >= 0 & res$t_coverage <= 1),
+  all(
+    abs(
+      res$t_coverage +
+      res$below_interval +
+      res$above_interval - 1
+    ) < 1e-12
+  )
+)
+```
+
+# 10. Exact Verification: Exponential
+
+```{r}
+exp_check <- res[res$distribution == "Exponential", ]
+
+n <- exp_check$n
+crit <- qnorm(0.975)
+
+exp_check$exact_coverage <-
+  pgamma(n + crit * sqrt(n), shape = n, rate = 1) -
+  pgamma(n - crit * sqrt(n), shape = n, rate = 1)
+
+exp_check$error <-
+  exp_check$known_sigma_coverage -
+  exp_check$exact_coverage
+
+# Theoretical
+exp_check$mcse <- sqrt(
+  exp_check$exact_coverage *
+  (1 - exp_check$exact_coverage) / exp_check$B
+)
+
+# Standardized
+exp_check$standardized_error <-
+  exp_check$error / exp_check$mcse
+
+exp_check$verified <-
+  abs(exp_check$standardized_error) <= 4
+
+knitr::kable(
+  exp_check[, c(
+    "n",
+    "known_sigma_coverage",
+    "exact_coverage",
+    "error",
+    "mcse",
+    "standardized_error",
+    "verified"
+  )],
+  digits = 6
+)
+```
+
+# 11. Exact Verification: Bernoulli
+
+```{r}
+exact_bernoulli_coverage <- function(n, p = 0.1) {
+
+  k <- 0:n
+  xbar <- k / n
+  s <- sqrt(n / (n - 1) * xbar * (1 - xbar))
+  crit <- qt(0.975, n - 1)
+
+  lower <- xbar - crit * s / sqrt(n)
+  upper <- xbar + crit * s / sqrt(n)
+
+  covered <- lower <= p & p <= upper
+
+  prob <- dbinom(k, size = n, prob = p)
+  sum(prob[covered])
+}
+
+bern_check <- res[
+  res$distribution == "Bernoulli (p=0.1)", 
+]
+
+bern_check$exact_coverage <- vapply(
+  bern_check$n,
+  exact_bernoulli_coverage,
+  numeric(1)
+)
+
+bern_check$error <-
+  bern_check$t_coverage -
+  bern_check$exact_coverage
+
+bern_check$mcse <- sqrt(
+  bern_check$exact_coverage *
+  (1 - bern_check$exact_coverage) / bern_check$B
+)
+
+bern_check$standardized_error <-
+  bern_check$error / bern_check$mcse
+
+bern_check$verified <-
+  abs(bern_check$standardized_error) <= 4
+
+knitr::kable(
+  bern_check[, c(
+    "n",
+    "t_coverage",
+    "exact_coverage",
+    "error",
+    "mcse",
+    "standardized_error",
+    "verified"
+  )],
+  digits = 6
+)
+```
+
+# 12. Final Verification
+
+```{r}
+normal_check <- res[res$distribution == "Normal", ]
+
+normal_check$exact_coverage <- 0.95
+
+normal_check$mcse <- sqrt(
+  0.95 * 0.05 / normal_check$B
+)
+
+normal_check$standardized_error <-
+  (normal_check$t_coverage - 0.95) /
+  normal_check$mcse
+
+normal_check$verified <-
+  abs(normal_check$standardized_error) <= 4
+
+verification_summary <- data.frame(
+  Distribution = c(
+    "Normal",
+    "Exponential",
+    "Bernoulli"
+  ),
+  Conditions = c(
+    nrow(normal_check),
+    nrow(exp_check),
+    nrow(bern_check)
+  ),
+  Passed = c(
+    sum(normal_check$verified),
+    sum(exp_check$verified),
+    sum(bern_check$verified)
+  ),
+  All_verified = c(
+    all(normal_check$verified),
+    all(exp_check$verified),
+    all(bern_check$verified)
+  )
+)
+
+knitr::kable(verification_summary)
+```
